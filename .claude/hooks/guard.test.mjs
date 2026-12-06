@@ -32,7 +32,6 @@ const transcript = (name, lines) => {
   return p;
 };
 const edit = { type: "assistant", message: { content: [{ type: "tool_use", name: "Edit", input: { file_path: "/x.tsx" } }] } };
-const shot = { type: "user", message: { content: [{ type: "tool_result", content: [{ type: "image", source: { type: "base64", data: "x" } }] }] } };
 const say = (text) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
 
 const run = (mode, tool_name, tool_input, transcript_path) => {
