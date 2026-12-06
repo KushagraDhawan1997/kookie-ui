@@ -19,10 +19,24 @@ runs before and after every tool call and when a turn ends. It is wired up in
    `clean`, `stash`, `add -A`, `add .`, `commit -a`, `pull`, `rebase`, `merge`. Before every shell
    command it keeps a copy of each of his changed files in `.git/claude-guard/backup/`, and if a
    command changes one anyway (a formatter, say), the agent is told to stop and report it.
-5. **"Done" without proof.** A turn, or a chat message, that says done, fixed, works, live,
-   checked, verified and so on is sent back unless a screenshot or other image was looked at
-   after the last change. Saying plainly "not checked" always goes through.
-6. **Itself.** Agents can't edit, delete or switch off the guard or the Claude settings.
+5. **"Done" without a real check, and blockers without a probe.** A turn or a chat message that
+   says done, fixed, works, live, checked, passed, ✅ and so on is sent back unless a check run
+   through `check.mjs` passed after the last change. A message that reports a blocker (private,
+   can't access, not found, offline, no permission, broken, missing) is sent back unless a check
+   was actually run in this session. Saying plainly "not checked" always goes through.
+6. **Itself.** Agents can't edit, delete or switch off the guard or the Claude settings, and can't
+   read the receipt key or write receipts.
+
+## Checks and receipts
+
+    node .claude/hooks/check.mjs "what this proves" -- <command> [args...]
+
+The runner runs the command and writes a sealed receipt to `~/.claude-guard/receipts/`: the claim,
+the command, the content of any script it ran (so a throwaway check is kept), the output, exit code,
+pass or fail, time and git commit. The seal is a keyed hash, with a key in `~/.claude-guard/key`
+that agents are blocked from reading. It prints `KOOKIE RECEIPT <id> PASS|FAIL`; the stop check only
+counts that line when it shows up in a tool's output in this session's own transcript, and only if
+the receipt's seal verifies. A check that cannot fail (`true`, `echo`, `exit 0`, `sleep`) is refused.
 
 ## Turning it off
 
@@ -38,12 +52,14 @@ agent is blocked from creating it. Turning it off does not lift rule 5.
   edits. If he and an agent edit the same moment, a brand-new file can be credited to the agent.
   Formatters that rewrite many files can't be stopped before they run; they are caught right
   after, with the copy kept.
-- Rule 5 matches words. An agent could dodge it with other words, and a screenshot proves the
-  agent looked, not that the result is right.
+- Rule 5 matches words, so an agent could dodge it with other words. A receipt proves a real check
+  ran and passed; it does not prove the check tests the right thing. A blocker only needs some probe
+  in the session, not one about that exact blocker. A program an agent writes could read the key
+  and forge a receipt; the guard only blocks the plain ways (shell, Read tool).
 - The hooks only load in sessions started inside this repo. A session started in the folder
   above needs the same settings there.
 
 ## Proof
 
-`node .claude/hooks/guard.test.mjs` builds a throwaway repo in a temp folder and runs 54 cases
+`node .claude/hooks/guard.test.mjs` builds a throwaway repo in a temp folder and runs 72 cases
 through the guard. It touches nothing else.

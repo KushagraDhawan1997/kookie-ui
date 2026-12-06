@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Agent|Task|EnterWorktree|.*post_message|.*send_message|.*edit_message",
+        "matcher": "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Agent|Task|EnterWorktree|.*post_message|.*send_message|.*edit_message",
         "hooks": [
           {
             "type": "command",
