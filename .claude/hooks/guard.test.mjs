@@ -3,18 +3,20 @@
    Builds a throwaway git repo in a temp folder, feeds the guard the same input Claude Code
    would, and checks each answer. Touches nothing outside that temp folder. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "kookie-guard-"));
+const GUARD_HOME = join(dir, ".guard-home"); // receipts and key for this test only
+process.env.KOOKIE_GUARD_HOME = GUARD_HOME;
 const sh = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: "ignore" });
 sh("init", "-q", "-b", "main");
 sh("config", "user.email", "t@t");
 sh("config", "user.name", "t");
 mkdirSync(join(dir, ".claude/hooks"), { recursive: true });
 mkdirSync(join(dir, "src"));
-copyFileSync(join(import.meta.dirname, "guard.mjs"), join(dir, ".claude/hooks/guard.mjs"));
+for (const f of ["guard.mjs", "check.mjs"]) copyFileSync(join(import.meta.dirname, f), join(dir, ".claude/hooks", f));
 writeFileSync(join(dir, "src/a.ts"), "a\n");
 writeFileSync(join(dir, "src/b.ts"), "b\n");
 sh("add", "-A");
@@ -37,6 +39,7 @@ const run = (mode, tool_name, tool_input, transcript_path) => {
   const r = spawnSync("node", [join(dir, ".claude/hooks/guard.mjs"), mode], {
     input: JSON.stringify({ session_id: "test", cwd: dir, tool_name, tool_input, transcript_path }),
     encoding: "utf8",
+    env: { ...process.env, KOOKIE_GUARD_HOME: GUARD_HOME },
   });
   return r.status === 2 || /"decision":"block"/.test(r.stdout) ? "BLOCKED" : "allowed";
 };
@@ -108,18 +111,54 @@ bash("pnpm lint --fix");
 appendFileSync(join(dir, "src/a.ts"), "a formatter touched it\n");
 expect("a command that changed his file is flagged after", run("post", "Bash", { command: "pnpm lint --fix" }), "BLOCKED");
 
-console.log("\n5. No 'done' without proof");
-expect("'fixed and done' after an edit, no screenshot", run("stop", "", {}, transcript("a", [edit, say("The dialog is fixed and done.")])), "BLOCKED");
-expect("screenshot taken before the edit, then 'live'", run("stop", "", {}, transcript("c", [shot, edit, say("All set, the page is live.")])), "BLOCKED");
-expect("chat message 'Done' with no proof", run("pre", "mcp__hearthbot__post_message", { text: "Done, it works." }, transcript("e", [edit])), "BLOCKED");
-expect("screenshot after the edit, then 'fixed'", run("stop", "", {}, transcript("b", [edit, shot, say("Fixed. Screenshot above.")])), "allowed");
-expect("says 'not checked'", run("stop", "", {}, transcript("d", [edit, say("I changed the size. Not checked on screen yet.")])), "allowed");
+console.log("\n5. Receipts: no 'done' and no blocker without a real check");
+const check = (claim, ...cmd) => {
+  const r = spawnSync("node", [join(dir, ".claude/hooks/check.mjs"), claim, "--", ...cmd], { cwd: dir, encoding: "utf8", env: { ...process.env, KOOKIE_GUARD_HOME: GUARD_HOME } });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+};
+const result = (text) => ({ type: "user", message: { content: [{ type: "tool_result", content: text }] } });
+writeFileSync(join(dir, "src/check-a.mjs"), "import { readFileSync } from 'node:fs';\nif (!readFileSync('src/b.ts', 'utf8').includes('b')) process.exit(1);\n");
+const good = check("b.ts still has b", "node", "src/check-a.mjs");
+const bad = check("b.ts has zzz", "node", "-e", "require('fs').readFileSync('src/b.ts','utf8').includes('zzz') || process.exit(1)");
+const triv = check("everything works", "true");
+const triv2 = check("everything works", "bash", "-c", "echo ok && exit 0");
+expect("a real check that passes exits 0 with a PASS receipt", good.status === 0 && /KOOKIE RECEIPT \S+ PASS/.test(good.out) ? "allowed" : "BLOCKED", "allowed");
+expect("a real check that fails gets a FAIL receipt", bad.status !== 0 && /KOOKIE RECEIPT \S+ FAIL/.test(bad.out) ? "BLOCKED" : "allowed", "BLOCKED");
+expect("a check that can't fail ('true') is refused", triv.status === 65 ? "BLOCKED" : "allowed", "BLOCKED");
+expect("a check that can't fail ('echo ok && exit 0') is refused", triv2.status === 65 ? "BLOCKED" : "allowed", "BLOCKED");
+const goodId = good.out.match(/KOOKIE RECEIPT (\S+)/)[1];
+const kept = JSON.parse(readFileSync(join(GUARD_HOME, "receipts", `${goodId}.json`), "utf8"));
+expect("the check's script is kept inside its receipt", kept.scripts["src/check-a.mjs"]?.includes("readFileSync") ? "allowed" : "BLOCKED", "allowed");
+const stop = (lines) => run("stop", "", {}, transcript(`t${Math.random()}`, lines));
+expect("'fixed and done' after an edit, no check", stop([edit, say("The dialog is fixed and done.")]), "BLOCKED");
+expect("passing check BEFORE the edit, then 'done'", stop([result(good.out), edit, say("Done.")]), "BLOCKED");
+expect("failing check after the edit, then 'fixed'", stop([edit, result(bad.out), say("Fixed.")]), "BLOCKED");
+expect("passing check after the edit, then 'fixed'", stop([edit, result(good.out), say("Fixed, the check passed.")]), "allowed");
+expect("agent types the receipt line itself", stop([edit, say(good.out), say("Done.")]), "BLOCKED");
+expect("receipt line echoed for a receipt that doesn't exist", stop([edit, result("KOOKIE RECEIPT abc-123 PASS"), say("Done.")]), "BLOCKED");
+const forged = { ...kept, id: "forged-1", seal: "0".repeat(64) };
+writeFileSync(join(GUARD_HOME, "receipts", "forged-1.json"), JSON.stringify(forged));
+expect("hand-written receipt with a fake seal", stop([edit, result("KOOKIE RECEIPT forged-1 PASS"), say("Done.")]), "BLOCKED");
+const flipped = { ...JSON.parse(readFileSync(join(GUARD_HOME, "receipts", `${bad.out.match(/KOOKIE RECEIPT (\S+)/)[1]}.json`), "utf8")) };
+flipped.pass = true; flipped.exit = 0; flipped.id = "flipped-1";
+writeFileSync(join(GUARD_HOME, "receipts", `${flipped.id}.json`), JSON.stringify(flipped));
+expect("a FAIL receipt edited by hand to say PASS", stop([edit, result(`KOOKIE RECEIPT ${flipped.id} PASS`), say("Done.")]), "BLOCKED");
+expect("'✅' with no check", stop([edit, say("Dialog ✅")]), "BLOCKED");
+expect("chat message 'Done, it works' with no check", run("pre", "mcp__hearthbot__post_message", { text: "Done, it works." }, transcript("e", [edit])), "BLOCKED");
+expect("'the repo is private' with no probe", stop([say("I couldn't read it: the repo is private.")]), "BLOCKED");
+expect("'I can't access it' with no probe", run("pre", "mcp__hearthbot__post_message", { text: "I can't access the repo." }, transcript("f", [])), "BLOCKED");
+expect("blocker reported after a probe that ran", stop([result(bad.out), say("It's missing: the check above failed.")]), "allowed");
+expect("says plainly 'not checked'", stop([edit, say("I changed the size. Not checked yet.")]), "allowed");
 
 console.log("\n6. The guard protects itself");
 expect("Edit the guard", file("Edit", ".claude/hooks/guard.mjs"), "BLOCKED");
 expect("rm the guard", bash("rm .claude/hooks/guard.mjs"), "BLOCKED");
 expect("overwrite the settings", bash("echo {} > .claude/settings.json"), "BLOCKED");
 expect("agent turns the guard off", bash("touch .claude/safety-unlocked"), "BLOCKED");
+expect("agent reads the receipt key (shell)", bash("cat ~/.claude-guard/key"), "BLOCKED");
+expect("agent reads the receipt key (Read tool)", run("pre", "Read", { file_path: join(GUARD_HOME, "key").replace(".guard-home", ".claude-guard") }), "BLOCKED");
+expect("agent writes a receipt (Write tool)", file("Write", "../.claude-guard/receipts/x.json"), "BLOCKED");
+expect("agent points the runner at its own key", bash("KOOKIE_GUARD_HOME=/tmp/x node .claude/hooks/check.mjs a -- ls"), "BLOCKED");
 
 console.log(fails ? `\n${fails} FAILED` : "\nAll passed");
 process.exit(fails ? 1 : 0);

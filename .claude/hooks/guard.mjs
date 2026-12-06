@@ -24,6 +24,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { verify } from "./check.mjs";
 
 const MODE = process.argv[2]; // pre | post | stop
 const SELF_DIR = import.meta.dirname;
@@ -371,7 +372,7 @@ function shellTargets(w, cwd) {
 }
 
 /* ---------- self protection ---------- */
-const PROTECTED = /(^|\/)\.claude\/(settings(\.local)?\.json|hooks\/|safety-unlocked)/;
+const PROTECTED = /(^|\/)\.claude\/(settings(\.local)?\.json|hooks\/|safety-unlocked|projects\/)|claude-guard/;
 const isProtected = (p) => PROTECTED.test(p);
 
 /* ---------- PreToolUse ---------- */
@@ -402,6 +403,7 @@ function checkCommand(cmd, cwdStart, depth = 0) {
       if (hit) return `${relative(repo, hit)} has uncommitted changes that this session did not make. It may be Kushagra's unsaved work, so leave it alone and tell him.`;
     }
     if (/\bsafety-unlocked\b/.test(raw.join(" "))) return "only Kushagra turns the safety guard off.";
+    if (/claude-guard|KOOKIE_GUARD_HOME/.test(raw.join(" "))) return "the guard's receipts, key and backups are not an agent's to read or change. Run checks with node .claude/hooks/check.mjs.";
   }
   return null;
 }
@@ -434,6 +436,7 @@ function pre() {
       );
     return;
   }
+  if (/^(Read|Grep|Glob)$/.test(tool) && /claude-guard/.test(JSON.stringify(ti))) block("the guard's key and receipts are not an agent's to read.");
   if (/^(Agent|Task)$/.test(tool) && /worktree/i.test(String(ti.isolation ?? ""))) block("worktrees are off limits. Run the agent without worktree isolation.");
   if (/worktree/i.test(tool)) block("worktrees are off limits on Kushagra's machines.");
   if (/(post_message|send_message|edit_message)$/.test(tool)) {
@@ -519,9 +522,11 @@ function post() {
   }
 }
 
-/* ---------- 5: no "done" without proof ---------- */
-const CLAIM = /\b(done|fixed|works|working now|live|shipped|deployed|verified|confirmed|checked|tested|passing|passes|all set|good to go|ready for you|complete[d]?|finished|resolved|looks (right|good|correct))\b/i;
+/* ---------- 5: no "done", and no blocker, without a receipt ---------- */
+const CLAIM = /\b(done|fixed|works|working now|live|shipped|deployed|verified|confirmed|checked|tested|passing|passes|passed|succeeded|success(ful)?|all set|good to go|ready for you|complete[d]?|finished|resolved|looks (right|good|correct))\b|✅|✔/i;
 const NEGATED = /\b(not|n't|never|un|haven'?t|hasn'?t|wasn'?t|isn'?t|without)\s+(yet\s+)?(been\s+)?(done|fixed|live|verified|confirmed|checked|tested|complete[d]?|finished|resolved)\b|\bnot checked\b|\bunchecked\b|\bunverified\b|\buntested\b/gi;
+const BLOCKER = /\b(private|can'?t (access|reach|read|find|open|see)|cannot (access|reach|read|find|open|see)|couldn'?t (access|reach|read|find|open|see)|unable to|no access|not accessible|inaccessible|not found|404|403|offline|unreachable|no permission|permission denied|not allowed|forbidden|broken|missing|doesn'?t exist|does not exist|isn'?t installed|not installed|unavailable)\b/i;
+const MARK = /KOOKIE RECEIPT (\S+) (PASS|FAIL)/g;
 
 function readTranscript() {
   const p = input.transcript_path;
@@ -539,10 +544,10 @@ function readTranscript() {
     .filter(Boolean);
 }
 
-/* Index of the last file change, and of the last image the agent saw. */
+/* Where the last file change was, and every sealed receipt this session's tool results show. */
 function proofState(entries) {
   let lastChange = -1;
-  let lastImage = -1;
+  const receipts = [];
   entries.forEach((e, i) => {
     const content = e.message?.content;
     if (!Array.isArray(content)) return;
@@ -550,28 +555,38 @@ function proofState(entries) {
       if (item?.type === "tool_use") {
         const n = item.name || "";
         if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(n)) lastChange = i;
-        if (n === "Bash" && /(\bsed\s+-i|>\s*\S|\btee\b|\bgit\s+(commit|apply|am)\b|--write|--fix)/.test(item.input?.command ?? "")) lastChange = i;
+        if (n === "Bash" && /(\bsed\s+-i|>\s*\S|\btee\b|\bgit\s+(commit|apply|am|checkout|restore|reset|merge|pull|rebase)\b|--write|--fix)/.test(item.input?.command ?? "")) lastChange = i;
       }
+      // Only tool output counts: a marker the agent types in its own words is not a receipt.
       if (item?.type === "tool_result") {
-        const c = item.content;
-        if (Array.isArray(c) && c.some((x) => x?.type === "image")) lastImage = i;
+        for (const m of JSON.stringify(item.content ?? "").matchAll(MARK)) {
+          const r = verify(m[1]);
+          if (r && (r.pass ? "PASS" : "FAIL") === m[2]) receipts.push({ i, ...r });
+        }
       }
-      if (item?.type === "image") lastImage = i;
     }
   });
-  return { lastChange, lastImage };
+  return { lastChange, receipts };
 }
 
 function claimWithoutProof(text) {
-  const stripped = text.replace(NEGATED, "");
-  const m = stripped.match(CLAIM);
-  if (!m) return null;
-  const { lastChange, lastImage } = proofState(readTranscript());
-  if (lastImage > lastChange) return null;
-  return (
-    `the message says "${m[0]}", but no screenshot or image was looked at since the last change, so it is not proven. ` +
-    `Either open the result and take a screenshot (then look at it), or rewrite the message to say plainly what was not checked.`
-  );
+  const doneWord = text.replace(NEGATED, "").match(CLAIM)?.[0];
+  const blockWord = text.match(BLOCKER)?.[0];
+  if (!doneWord && !blockWord) return null;
+  const { lastChange, receipts } = proofState(readTranscript());
+  if (doneWord && !receipts.some((r) => r.pass && r.i > lastChange))
+    return (
+      `the message says "${doneWord}", but no passing check has run since the last change, so it is not proven. ` +
+      `Run one that would fail if the claim were false: node .claude/hooks/check.mjs "what it proves" -- <command>. ` +
+      `If you can't, rewrite the message to say plainly what is not checked.`
+    );
+  if (blockWord && !receipts.length)
+    return (
+      `the message reports a blocker ("${blockWord}"), but no check in this session proved it. ` +
+      `Probe it first, for example: node .claude/hooks/check.mjs "repo is public" -- bash -c '[ "$(gh api repos/OWNER/REPO --jq .private)" = false ]'. ` +
+      `If you can't, say plainly that it is not checked.`
+    );
+  return null;
 }
 
 function stop() {
